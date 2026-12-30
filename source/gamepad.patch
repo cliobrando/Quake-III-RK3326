@@ -1,0 +1,203 @@
+diff --git a/code/client/cl_input.c b/code/client/cl_input.c
+index d71badb..a410a82 100644
+--- a/code/client/cl_input.c
++++ b/code/client/cl_input.c
+@@ -400,36 +400,32 @@ void CL_JoystickEvent( int axis, int value, int time ) {
+ CL_JoystickMove
+ =================
+ */
+-static void CL_JoystickMove( usercmd_t *cmd ) {
+-	//int		movespeed;
+-	float	anglespeed;
++static float CL_StickValue( const char *axisName, const char *scaleName, qboolean curve ) {
++	int axis = Cvar_VariableIntegerValue( axisName );
++	float f;
+ 
+-	if ( in_speed.active ^ cl_run->integer ) {
+-		//movespeed = 2;
+-	} else {
+-		//movespeed = 1;
+-		cmd->buttons |= BUTTON_WALKING;
+-	}
++	if ( axis < 0 || axis >= MAX_JOYSTICK_AXIS )
++		return 0.0f;
++	f = Com_Clamp( -1.0f, 1.0f, cl.joystickAxis[ axis ] / 32767.0f );
+ 
+-	if ( in_speed.active ) {
+-		anglespeed = 0.001 * cls.frametime * cl_anglespeedkey->value;
+-	} else {
+-		anglespeed = 0.001 * cls.frametime;
+-	}
++	if ( curve )
++		f *= fabsf( f ); // small movements of the stick aim finely
++	return f * 32767.0f * Cvar_VariableValue( scaleName );
++}
+ 
+-	if ( !in_strafe.active ) {
+-		cl.viewangles[YAW] += anglespeed * cl_yawspeed->value * cl.joystickAxis[AXIS_SIDE];
+-	} else {
+-		cmd->rightmove = ClampCharMove( cmd->rightmove + cl.joystickAxis[AXIS_SIDE] );
+-	}
++static void CL_JoystickMove( usercmd_t *cmd ) {
++	float	turn;
+ 
+-	if ( in_mlooking ) {
+-		cl.viewangles[PITCH] += anglespeed * cl_pitchspeed->value * cl.joystickAxis[AXIS_FORWARD];
+-	} else {
+-		cmd->forwardmove = ClampCharMove( cmd->forwardmove + cl.joystickAxis[AXIS_FORWARD] );
+-	}
++	if ( Key_GetCatcher() & ( KEYCATCH_UI | KEYCATCH_CONSOLE | KEYCATCH_MESSAGE ) )
++		return;
++
++	// j_yaw and j_pitch: degrees per second and axis unit; the menu's mouse speed (5 by default) scales both
++	turn = 0.001f * cls.frametime * Cvar_VariableValue( "sensitivity" ) / 5.0f * cl.cgameSensitivity;
++	cl.viewangles[YAW] += turn * CL_StickValue( "j_yaw_axis", "j_yaw", qtrue );
++	cl.viewangles[PITCH] += turn * CL_StickValue( "j_pitch_axis", "j_pitch", qtrue );
+ 
+-	cmd->upmove = ClampCharMove( cmd->upmove + cl.joystickAxis[AXIS_UP] );
++	cmd->rightmove = ClampCharMove( cmd->rightmove + (int)CL_StickValue( "j_side_axis", "j_side", qfalse ) );
++	cmd->forwardmove = ClampCharMove( cmd->forwardmove + (int)CL_StickValue( "j_forward_axis", "j_forward", qfalse ) );
+ }
+ 
+ 
+diff --git a/code/sdl/sdl_glw.h b/code/sdl/sdl_glw.h
+index 15cdb38..5c32f3a 100644
+--- a/code/sdl/sdl_glw.h
++++ b/code/sdl/sdl_glw.h
+@@ -29,7 +29,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
+ #	include <SDL.h>
+ #endif
+ 
+-//#define USE_JOYSTICK
++#define USE_JOYSTICK
+ 
+ typedef struct
+ {
+diff --git a/code/sdl/sdl_input.c b/code/sdl/sdl_input.c
+index 1731917..74c0fb5 100644
+--- a/code/sdl/sdl_input.c
++++ b/code/sdl/sdl_input.c
+@@ -723,6 +723,77 @@ static qboolean KeyToAxisAndSign(int keynum, int *outAxis, int *outSign)
+ }
+ 
+ 
++/*
++===============
++IN_PadKey
++
++The menus know keys and a mouse only, so there the buttons act as those. A button that
++was pressed as one key is released as the same, even if a menu opened or closed meanwhile.
++===============
++*/
++static void IN_PadKey( int key, qboolean down )
++{
++	static int sent[ K_PAD0_TOUCHPAD - K_PAD0_A + 1 ];
++	int *s = &sent[ key - K_PAD0_A ];
++
++	if ( down )
++	{
++		*s = key;
++		if ( key == K_PAD0_START )
++			*s = K_ESCAPE;
++		else if ( Key_GetCatcher() & KEYCATCH_UI )
++		{
++			switch ( key )
++			{
++				case K_PAD0_A: *s = K_ENTER; break;
++				case K_PAD0_B: case K_PAD0_BACK: *s = K_ESCAPE; break;
++				case K_PAD0_RIGHTTRIGGER: case K_PAD0_RIGHTSHOULDER: *s = K_MOUSE1; break;
++				case K_PAD0_DPAD_UP: *s = K_UPARROW; break;
++				case K_PAD0_DPAD_DOWN: *s = K_DOWNARROW; break;
++				case K_PAD0_DPAD_LEFT: *s = K_LEFTARROW; break;
++				case K_PAD0_DPAD_RIGHT: *s = K_RIGHTARROW; break;
++				default: break;
++			}
++		}
++	}
++
++	if ( *s )
++		Com_QueueEvent( in_eventTime, SE_KEY, *s, down, 0, NULL );
++	if ( !down )
++		*s = 0;
++}
++
++
++/*
++===============
++IN_PadPointer
++
++In the menus the sticks move the pointer.
++===============
++*/
++static void IN_PadPointer( void )
++{
++	static float restX, restY;
++	static int last;
++	int i, dx, dy, msec = Com_Clamp( 1, 50, in_eventTime - last );
++
++	last = in_eventTime;
++	if ( !( Key_GetCatcher() & KEYCATCH_UI ) )
++		return;
++
++	for ( i = SDL_CONTROLLER_AXIS_LEFTX; i <= SDL_CONTROLLER_AXIS_RIGHTX; i += SDL_CONTROLLER_AXIS_RIGHTX - SDL_CONTROLLER_AXIS_LEFTX )
++	{
++		restX += stick_state.oldaaxes[i] / 32767.0f * msec * 0.35f;
++		restY += stick_state.oldaaxes[i + 1] / 32767.0f * msec * 0.35f;
++	}
++
++	dx = (int)restX; dy = (int)restY;
++	restX -= dx; restY -= dy;
++	if ( dx || dy )
++		Com_QueueEvent( in_eventTime, SE_MOUSE, dx, dy, 0, NULL );
++}
++
++
+ /*
+ ===============
+ IN_GamepadMove
+@@ -744,11 +815,11 @@ static void IN_GamepadMove( void )
+ 		{
+ #if SDL_VERSION_ATLEAST( 2, 0, 14 )
+ 			if ( i >= SDL_CONTROLLER_BUTTON_MISC1 ) {
+-				Com_QueueEvent(in_eventTime, SE_KEY, K_PAD0_MISC1 + i - SDL_CONTROLLER_BUTTON_MISC1, pressed, 0, NULL);
++				IN_PadKey( K_PAD0_MISC1 + i - SDL_CONTROLLER_BUTTON_MISC1, pressed );
+ 			} else
+ #endif
+ 			{
+-				Com_QueueEvent(in_eventTime, SE_KEY, K_PAD0_A + i, pressed, 0, NULL);
++				IN_PadKey( K_PAD0_A + i, pressed );
+ 			}
+ 			stick_state.buttons[i] = pressed;
+ 		}
+@@ -829,19 +900,19 @@ static void IN_GamepadMove( void )
+ 
+ 			// positive to negative/neutral -> keyup
+ 			if (!posAnalog && posKey && oldAxis > 0 && axis <= 0)
+-				Com_QueueEvent(in_eventTime, SE_KEY, posKey, qfalse, 0, NULL);
++				IN_PadKey( posKey, qfalse );
+ 
+ 			// negative to positive/neutral -> keyup
+ 			if (!negAnalog && negKey && oldAxis < 0 && axis >= 0)
+-				Com_QueueEvent(in_eventTime, SE_KEY, negKey, qfalse, 0, NULL);
++				IN_PadKey( negKey, qfalse );
+ 
+ 			// negative/neutral to positive -> keydown
+ 			if (!posAnalog && posKey && oldAxis <= 0 && axis > 0)
+-				Com_QueueEvent(in_eventTime, SE_KEY, posKey, qtrue, 0, NULL);
++				IN_PadKey( posKey, qtrue );
+ 
+ 			// positive/neutral to negative -> keydown
+ 			if (!negAnalog && negKey && oldAxis >= 0 && axis < 0)
+-				Com_QueueEvent(in_eventTime, SE_KEY, negKey, qtrue, 0, NULL);
++				IN_PadKey( negKey, qtrue );
+ 
+ 			stick_state.oldaaxes[i] = axis;
+ 		}
+@@ -876,6 +947,7 @@ static void IN_JoyMove( void )
+ 	if (gamepad)
+ 	{
+ 		IN_GamepadMove();
++		IN_PadPointer();
+ 		return;
+ 	}
+ 

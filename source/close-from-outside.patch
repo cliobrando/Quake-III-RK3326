@@ -1,0 +1,72 @@
+diff --git a/code/unix/linux_signals.c b/code/unix/linux_signals.c
+index b37ced7..3ae5acd 100644
+--- a/code/unix/linux_signals.c
++++ b/code/unix/linux_signals.c
+@@ -20,6 +20,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
+ ===========================================================================
+ */
+ #include <signal.h>
++#include <unistd.h>
+ 
+ #ifdef _DEBUG
+ #include <execinfo.h>
+@@ -38,6 +39,20 @@ static qboolean signalcaught = qfalse;
+ 
+ extern void NORETURN Sys_Exit( int code );
+ 
++volatile sig_atomic_t sys_quitRequested = 0;
++
++/*
++Asked to close from outside. Shutting the renderer down from here can wait forever for a lock that
++the interrupted graphics driver holds, so the main loop does it after the current frame.
++*/
++static void quit_handler( int sig )
++{
++	if ( sys_quitRequested )
++		_exit( 1 ); // asked twice: the main loop is stuck
++	sys_quitRequested = 1;
++}
++
++
+ static void signal_handler( int sig )
+ {
+ 	char msg[32];
+@@ -74,7 +89,7 @@ static void signal_handler( int sig )
+ void InitSig( void )
+ {
+ 	signal( SIGINT, SIG_IGN );
+-	signal( SIGHUP, signal_handler );
++	signal( SIGHUP, quit_handler );
+ 	signal( SIGQUIT, signal_handler );
+ 	signal( SIGILL, signal_handler );
+ 	signal( SIGTRAP, signal_handler );
+@@ -82,5 +97,5 @@ void InitSig( void )
+ 	signal( SIGBUS, signal_handler );
+ 	signal( SIGFPE, signal_handler );
+ 	signal( SIGSEGV, signal_handler );
+-	signal( SIGTERM, signal_handler );
++	signal( SIGTERM, quit_handler );
+ }
+diff --git a/code/unix/unix_main.c b/code/unix/unix_main.c
+index 1f30a13..26bb5f1 100644
+--- a/code/unix/unix_main.c
++++ b/code/unix/unix_main.c
+@@ -978,6 +978,9 @@ static int Sys_ParseArgs( int argc, const char* argv[] )
+ }
+ 
+ 
++#include <signal.h>
++extern volatile sig_atomic_t sys_quitRequested;
++
+ int main( int argc, const char* argv[] )
+ {
+ 	char con_title[ MAX_CVAR_VALUE_STRING ];
+@@ -1053,6 +1056,8 @@ int main( int argc, const char* argv[] )
+ 
+ 	while (1)
+ 	{
++		if ( sys_quitRequested )
++			Com_Quit_f();
+ #ifdef __linux__
+ 		Sys_ConfigureFPU();
+ #endif
